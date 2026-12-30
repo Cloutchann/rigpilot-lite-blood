@@ -1,0 +1,47 @@
+namespace rigpilot_lite
+
+pub const DEFAULT_LM_STUDIO_URL: str = "http://127.0.0.1:1234"
+pub const DEFAULT_PORT: u16 = 5050u16
+
+/// Runtime configuration resolved from environment variables.
+@derive(std.Eq, std.Show)
+pub struct Config {
+    pub lm_studio_url: str,
+    pub port: u16,
+}
+
+/// Strips whitespace and trailing slashes from an upstream base URL, falling back to localhost LM Studio.
+pub fn normalize_base_url(raw: str) -> str {
+    let url: str = raw.trim().clone()
+    while url.len() > 0u64 && url.ends_with("/") {
+        url = url[0u64..url.len() - 1u64].clone()
+    }
+    if url.len() == 0u64 {
+        DEFAULT_LM_STUDIO_URL
+    } else {
+        url
+    }
+}
+
+/// Parses a valid TCP port (1..=65535), returning `DEFAULT_PORT` on missing or invalid input.
+pub fn parse_port(raw: Option<str>) -> u16 {
+    let .Some(text) = raw else {
+        return DEFAULT_PORT
+    }
+    let parsed: u64 = std.num.parse_u64(text.trim()) ?? 0u64
+    if parsed >= 1u64 && parsed <= 65535u64 {
+        parsed.to_u16()
+    } else {
+        DEFAULT_PORT
+    }
+}
+
+/// Loads `LM_STUDIO_URL` (default `http://127.0.0.1:1234`) and `PORT` (default `5050`) from `std.sys.Env`.
+pub fn load_config() -> Config needs { std.sys.Env } {
+    let raw_url: str = std.sys.Env.var("LM_STUDIO_URL") ?? ""
+    let raw_port: Option<str> = std.sys.Env.var("PORT")
+    Config {
+        lm_studio_url: normalize_base_url(raw_url),
+        port: parse_port(raw_port),
+    }
+}

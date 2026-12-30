@@ -1,0 +1,157 @@
+namespace rigpilot_lite
+
+const ROUTE_UI: u32 = 1u32
+const ROUTE_HEALTH: u32 = 2u32
+const ROUTE_MODELS: u32 = 3u32
+const ROUTE_CHAT: u32 = 4u32
+
+/// Converts a typed `UpstreamError` into an HTTP JSON error response.
+pub fn error_response(err: UpstreamError) -> http.Response {
+    match err {
+        UpstreamError.BadRequest { detail } => {
+            http.Response.json(400u16, ApiErrorBody { error: detail.clone(), code: "bad_request" })
+        },
+        UpstreamError.Unreachable { url, detail } => {
+            http.Response.json(
+                502u16,
+                ApiErrorBody { error: "LM Studio unreachable at $url: $detail", code: "upstream_unreachable" },
+            )
+        },
+        UpstreamError.BadStatus { status, detail, .. } => {
+            http.Response.json(
+                502u16,
+                ApiErrorBody { error: "LM Studio returned HTTP $status: $detail", code: "upstream_status" },
+            )
+        },
+        UpstreamError.InvalidResponse { detail } => {
+            http.Response.json(502u16, ApiErrorBody { error: detail.clone(), code: "invalid_upstream_response" })
+        },
+    }
+}
+
+/// Handles `GET /` by serving the single-page dark-glass chat UI.
+pub fn handle_ui() -> http.Response {
+    http.Response.text(200u16, ui_html()).with_content_type("text/html; charset=utf-8")
+}
+
+/// Handles `GET /api/health` by checking LM Studio reachability via `http.Client`.
+pub fn handle_health(base_url: str) -> http.Response needs { http.Client } {
+    http.Response.json(200u16, check_health(base_url))
+}
+
+/// Handles `GET /api/models` by proxying `/v1/models` via `http.Client`.
+pub fn handle_models(base_url: str) -> http.Response needs { http.Client } {
+    try {
+        let models: Vec<str> = fetch_models(base_url)?
+        http.Response.json(200u16, ModelsResponse { models, upstream: base_url.clone() })
+    } catch {
+        e => error_response(e),
+    }
+}
+
+/// Handles `POST /api/chat` by decoding JSON and proxying `/v1/chat/completions` via `http.Client`.
+pub fn handle_chat_body(base_url: str, raw_body: str) -> http.Response needs { http.Client } {
+    let parsed: ChatRequest = try {
+        std.json.decode<ChatRequest>(raw_body)?
+    } catch {
+        e => {
+            return http.Response.json(
+                400u16,
+                ApiErrorBody { error: "invalid JSON request body: $e", code: "invalid_json" },
+            )
+        },
+    }
+
+    try {
+        let reply: ChatResponse = proxy_chat(base_url, move parsed)?
+        http.Response.json(200u16, reply)
+    } catch {
+        e => error_response(e),
+    }
+}
+
+/// `http.App` layer wiring `/`, `/api/health`, `/api/models`, and `/api/chat`.
+pub layer App.RigPilotLite(base_url: str): http.App needs { http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", ROUTE_UI)?
+        b.add(http.Method.Get, "/api/health", ROUTE_HEALTH)?
+        b.add(http.Method.Get, "/api/models", ROUTE_MODELS)?
+        b.add(http.Method.Post, "/api/chat", ROUTE_CHAT)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid: u32 = req.route_id()
+        if rid == ROUTE_UI {
+            handle_ui()
+        } else if rid == ROUTE_HEALTH {
+            handle_health(base_url)
+        } else if rid == ROUTE_MODELS {
+            handle_models(base_url)
+        } else if rid == ROUTE_CHAT {
+            let raw: str = try { std.bytes.to_str(req.body_bytes())? } catch {
+                e => {
+                    return http.Response.json(
+                        400u16,
+                        ApiErrorBody { error: "request body must be valid UTF-8: $e", code: "invalid_utf8" },
+                    )
+                },
+            }
+            handle_chat_body(base_url, raw)
+        } else {
+            http.Response.json(404u16, ApiErrorBody { error: "not found", code: "not_found" })
+        }
+    }
+}
+
+/// Binds strictly to `127.0.0.1:<port>` (localhost only) and serves requests until interrupted.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let cfg: Config = load_config()
+        let lm_url: str = cfg.lm_studio_url
+        let port: u16 = cfg.port
+
+        let bound: (http.BoundServer, http.ServerHandle) = try {
+            http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port })?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("rigpilot-lite-blood: failed to bind 127.0.0.1:$port: $e")
+                return 1u8
+            },
+        }
+        let (srv, handle) = bound
+        defer handle.release()
+
+        std.sys.Stdio.eprintln("rigpilot-lite-blood listening on http://127.0.0.1:$port (upstream: $lm_url)")
+
+        let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }
+
+        provide { tls.Disabled, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            provide { App.RigPilotLite(lm_url) } {
+                provide {
+                    http.Exchange.FromApp,
+                    http.WorkerLane.None,
+                    http.PipeLane.None,
+                    http.Ticker.None,
+                    http.SseHub.None,
+                } {
+                    try {
+                        srv.run()?
+                        0u8
+                    } catch {
+                        std.sys.IoError { kind, .. } => {
+                            std.sys.Stdio.eprintln("rigpilot-lite-blood server stopped: $kind")
+                            1u8
+                        },
+                        e => {
+                            std.sys.Stdio.eprintln("rigpilot-lite-blood route conflict: $e")
+                            1u8
+                        },
+                    }
+                }
+            }
+        }
+    }
+}

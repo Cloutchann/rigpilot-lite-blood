@@ -1,0 +1,154 @@
+namespace rigpilot_lite
+
+priv layer MockEnv(lm_url: Option<str>, port: Option<str>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "LM_STUDIO_URL" {
+            lm_url.clone()
+        } else if name == "PORT" {
+            port.clone()
+        } else {
+            Option.None
+        }
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { Option.None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { Option.None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "mock-host" }
+}
+
+test "normalize_base_url strips trailing slashes and applies default" {
+    assert normalize_base_url("") == "http://127.0.0.1:1234"
+    assert normalize_base_url("   ") == "http://127.0.0.1:1234"
+    assert normalize_base_url("http://127.0.0.1:1234///") == "http://127.0.0.1:1234"
+    assert normalize_base_url(" http://10.0.0.5:8080/ ") == "http://10.0.0.5:8080"
+}
+
+test "load_config reads LM_STUDIO_URL and PORT from mocked Env effect" {
+    provide { MockEnv(Option.Some("http://127.0.0.1:9999/"), Option.Some("8088")) } {
+        let cfg: Config = load_config()
+        assert cfg.lm_studio_url == "http://127.0.0.1:9999"
+        assert cfg.port == 8088u16
+    }
+
+    provide { MockEnv(Option.None, Option.Some("not-a-port")) } {
+        let cfg: Config = load_config()
+        assert cfg.lm_studio_url == DEFAULT_LM_STUDIO_URL
+        assert cfg.port == DEFAULT_PORT
+    }
+}
+
+test "fetch_models proxies /v1/models and filters embedding models with mocked http.Client" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/v1/models",
+            200u16,
+            r#"{"data":[{"id":"google/gemma-4-12b"},{"id":"text-embedding-nomic-embed-text-v1.5"},{"id":"qwen/qwen3.5-9b"}]}"#,
+        )
+
+        let models: Vec<str> = fetch_models("http://127.0.0.1:1234")?
+        assert models.len() == 2u64
+        assert models[0u64] == "google/gemma-4-12b"
+        assert models[1u64] == "qwen/qwen3.5-9b"
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "check_health reports ok when reachable and degraded when LM Studio is down" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200u16, r#"{"data":[{"id":"gemma-4"}]}"#)
+        let healthy: HealthPayload = check_health("http://127.0.0.1:1234")
+        assert healthy.status == "ok"
+        assert healthy.lm_studio_reachable
+        assert healthy.error == ""
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/v1/models" },
+            http.RequestError.Connect { detail: "connection refused" },
+        )
+        let degraded: HealthPayload = check_health("http://127.0.0.1:1234")
+        assert degraded.status == "degraded"
+        assert !degraded.lm_studio_reachable
+        assert degraded.error.contains("connection refused")
+    }
+}
+
+test "proxy_chat sends OpenAI payload and returns assistant reply" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            r#"{"model":"qwen/qwen3.5-9b","choices":[{"message":{"role":"assistant","content":"Hello from mocked LM Studio!"}}]}"#,
+        )
+
+        let req: ChatRequest = ChatRequest {
+            model: "qwen/qwen3.5-9b",
+            messages: [ChatMessage { role: "user", content: "Hi there" }],
+        }
+        let res: ChatResponse = proxy_chat("http://127.0.0.1:1234", move req)?
+        assert res.reply == "Hello from mocked LM Studio!"
+        assert res.model == "qwen/qwen3.5-9b"
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "proxy_chat rejects empty messages with typed UpstreamError.BadRequest" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let req: ChatRequest = ChatRequest { model: "gemma", messages: [] }
+        let outcome: Result<ChatResponse, UpstreamError> = try proxy_chat("http://127.0.0.1:1234", move req)
+        let got_bad_request: bool = match outcome {
+            .Err(UpstreamError.BadRequest { .. }) => true,
+            .Err(UpstreamError.Unreachable { .. }) => false,
+            .Err(UpstreamError.BadStatus { .. }) => false,
+            .Err(UpstreamError.InvalidResponse { .. }) => false,
+            .Ok(_) => false,
+        }
+        assert got_bad_request
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "HTTP handlers return expected status codes and payloads against mocked client" {
+    let ui_resp: http.Response = handle_ui()
+    assert ui_resp.status == 200u16
+    assert ui_resp.content_type == "text/html; charset=utf-8"
+    assert ui_html().contains("RigPilot Lite")
+    assert ui_html().contains("/api/chat")
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v1/models", 200u16, r#"{"data":[{"id":"gemma-4"}]}"#)
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200u16,
+            r#"{"model":"gemma-4","choices":[{"message":{"role":"assistant","content":"Mock reply"}}]}"#,
+        )
+
+        let h_resp: http.Response = handle_health("http://127.0.0.1:1234")
+        assert h_resp.status == 200u16
+
+        let m_resp: http.Response = handle_models("http://127.0.0.1:1234")
+        assert m_resp.status == 200u16
+
+        let ok_chat: http.Response = handle_chat_body(
+            "http://127.0.0.1:1234",
+            r#"{"model":"gemma-4","messages":[{"role":"user","content":"ping"}]}"#,
+        )
+        assert ok_chat.status == 200u16
+
+        let bad_json: http.Response = handle_chat_body("http://127.0.0.1:1234", "{not json")
+        assert bad_json.status == 400u16
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 500u16, "internal error")
+        let err_chat: http.Response = handle_chat_body(
+            "http://127.0.0.1:1234",
+            r#"{"model":"gemma-4","messages":[{"role":"user","content":"ping"}]}"#,
+        )
+        assert err_chat.status == 502u16
+    }
+}

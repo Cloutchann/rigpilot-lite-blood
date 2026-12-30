@@ -1,0 +1,520 @@
+namespace rigpilot_lite
+
+/// Single-page dark-glass HTML/CSS/JS chat UI served on `GET /`.
+/// Keeps conversation history in browser memory only (zero auth, zero database).
+pub fn ui_html() -> str {
+    r###"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark" />
+  <title>RigPilot Lite — Blood</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0d12;
+      --surface: rgba(21, 23, 28, 0.86);
+      --surface-strong: rgba(28, 31, 38, 0.94);
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f4f4f5;
+      --muted: #a1a1aa;
+      --dim: #71717a;
+      --accent: #3b82f6;
+      --accent-hover: #60a5fa;
+      --user-bg: rgba(29, 78, 216, 0.22);
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background:
+        radial-gradient(circle at 14% 12%, rgba(59, 130, 246, 0.10), transparent 42%),
+        radial-gradient(circle at 86% 85%, rgba(139, 92, 246, 0.09), transparent 44%),
+        var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+
+    body {
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      overflow: hidden;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 18px;
+      background: rgba(15, 17, 23, 0.78);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--warn);
+      box-shadow: 0 0 10px currentColor;
+      flex-shrink: 0;
+    }
+    .dot.ok { background: var(--ok); color: var(--ok); }
+    .dot.err { background: var(--err); color: var(--err); }
+
+    .title {
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+    }
+
+    .badge {
+      font-size: 11px;
+      color: var(--muted);
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.04);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 240px;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    button {
+      font: inherit;
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 7px 12px;
+      font-size: 12.5px;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+    }
+    button:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.11);
+      border-color: var(--border-strong);
+    }
+    button:active:not(:disabled) { transform: scale(0.97); }
+    button:disabled { opacity: 0.42; cursor: not-allowed; }
+    button:focus-visible, select:focus-visible, textarea:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px 16px 12px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    #messages {
+      width: 100%;
+      max-width: 780px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .empty {
+      margin: auto;
+      text-align: center;
+      max-width: 440px;
+      padding: 36px 20px;
+      color: var(--muted);
+    }
+    .empty h1 {
+      margin: 0 0 8px;
+      font-size: 20px;
+      color: var(--text);
+    }
+    .empty p {
+      margin: 0;
+      font-size: 13.5px;
+      line-height: 1.55;
+    }
+
+    .msg {
+      padding: 13px 16px;
+      border-radius: 20px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      max-width: 90%;
+      line-height: 1.55;
+      font-size: 14.5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .msg.user {
+      align-self: flex-end;
+      background: var(--user-bg);
+      border-color: rgba(59, 130, 246, 0.35);
+    }
+
+    .msg.assistant {
+      align-self: flex-start;
+    }
+
+    .msg-meta {
+      font-size: 11px;
+      color: var(--dim);
+      margin-bottom: 6px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+
+    .composer-wrap {
+      width: 100%;
+      padding: 8px 14px max(14px, env(safe-area-inset-bottom));
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      background: linear-gradient(to top, var(--bg) 70%, transparent);
+      flex-shrink: 0;
+    }
+
+    #error-bar {
+      width: 100%;
+      max-width: 780px;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 14px;
+      border-radius: 14px;
+      font-size: 12.5px;
+      color: #fecaca;
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.32);
+    }
+
+    .composer {
+      width: 100%;
+      max-width: 780px;
+      background: var(--surface-strong);
+      backdrop-filter: blur(22px);
+      -webkit-backdrop-filter: blur(22px);
+      border: 1px solid var(--border-strong);
+      border-radius: 26px;
+      padding: 12px 14px 10px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    textarea {
+      width: 100%;
+      min-height: 44px;
+      max-height: 170px;
+      resize: none;
+      border: 0;
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      font-size: 15px;
+      line-height: 1.5;
+      padding: 2px 4px;
+    }
+    textarea::placeholder { color: var(--dim); }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .left-tools {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    select {
+      appearance: none;
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 7px 14px;
+      font: inherit;
+      font-size: 12.5px;
+      max-width: 260px;
+      cursor: pointer;
+    }
+
+    .hint {
+      font-size: 11px;
+      color: var(--dim);
+    }
+
+    .send-btn {
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      border: 0;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--accent);
+      color: #fff;
+      font-size: 18px;
+      font-weight: 700;
+      box-shadow: 0 0 18px rgba(59, 130, 246, 0.35);
+      flex-shrink: 0;
+    }
+    .send-btn:hover:not(:disabled) { background: var(--accent-hover); }
+
+    .footer-note {
+      font-size: 11px;
+      color: var(--dim);
+      text-align: center;
+    }
+
+    @media (max-width: 540px) {
+      .badge, .hint { display: none; }
+      select { max-width: 190px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span id="status-dot" class="dot" title="Checking LM Studio"></span>
+      <span class="title">RigPilot Lite</span>
+      <span id="status-text" class="badge">Connecting…</span>
+    </div>
+    <div class="header-actions">
+      <button id="refresh-btn" type="button" title="Reload models from LM Studio">Refresh</button>
+      <button id="clear-btn" type="button" title="Clear in-memory conversation">Clear</button>
+    </div>
+  </header>
+
+  <main id="scroll-pane">
+    <div id="messages">
+      <div class="empty" id="empty-state">
+        <h1>Local LM Studio Chat</h1>
+        <p>Zero auth, zero database, zero PC tools. Conversation stays in your browser memory only. Press Enter for a new line, and Ctrl+Enter (or ↑) to send.</p>
+      </div>
+    </div>
+  </main>
+
+  <div class="composer-wrap">
+    <div id="error-bar" role="alert">
+      <span id="error-text"></span>
+      <button id="error-close" type="button" aria-label="Dismiss error">×</button>
+    </div>
+
+    <form id="chat-form" class="composer">
+      <textarea
+        id="prompt"
+        rows="2"
+        enterkeyhint="enter"
+        placeholder="Ask your local model… (Enter = new line, Ctrl+Enter = send)"
+      ></textarea>
+      <div class="toolbar">
+        <div class="left-tools">
+          <select id="model-select" aria-label="Select LM Studio model">
+            <option value="local-model">local-model</option>
+          </select>
+          <span class="hint">Ctrl+Enter to send</span>
+        </div>
+        <button id="send-btn" class="send-btn" type="submit" aria-label="Send message" title="Send (Ctrl+Enter)">↑</button>
+      </div>
+    </form>
+    <div class="footer-note">Zero auth · Zero DB · Localhost only · Powered by Blood</div>
+  </div>
+
+  <script>
+    const history = [];
+    let sending = false;
+
+    const messagesEl = document.getElementById('messages');
+    const scrollPane = document.getElementById('scroll-pane');
+    const promptEl = document.getElementById('prompt');
+    const modelEl = document.getElementById('model-select');
+    const sendBtn = document.getElementById('send-btn');
+    const statusDot = document.getElementById('status-dot');
+    const statusText = document.getElementById('status-text');
+    const errorBar = document.getElementById('error-bar');
+    const errorText = document.getElementById('error-text');
+
+    function showError(msg) {
+      errorText.textContent = msg;
+      errorBar.style.display = 'flex';
+    }
+    function clearError() {
+      errorBar.style.display = 'none';
+      errorText.textContent = '';
+    }
+
+    function renderMessages() {
+      messagesEl.innerHTML = '';
+      if (history.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.innerHTML = '<h1>Local LM Studio Chat</h1><p>Zero auth, zero database, zero PC tools. Conversation stays in your browser memory only. Press Enter for a new line, and Ctrl+Enter (or ↑) to send.</p>';
+        messagesEl.appendChild(empty);
+        return;
+      }
+      for (const m of history) {
+        const card = document.createElement('div');
+        card.className = 'msg ' + (m.role === 'user' ? 'user' : 'assistant');
+        const meta = document.createElement('div');
+        meta.className = 'msg-meta';
+        meta.textContent = m.role === 'user' ? 'You' : (m.model || 'Assistant');
+        const body = document.createElement('div');
+        body.textContent = m.content;
+        card.appendChild(meta);
+        card.appendChild(body);
+        messagesEl.appendChild(card);
+      }
+      scrollPane.scrollTop = scrollPane.scrollHeight;
+    }
+
+    async function checkHealthAndModels() {
+      try {
+        const hRes = await fetch('/api/health');
+        const h = await hRes.json();
+        if (h.lm_studio_reachable) {
+          statusDot.className = 'dot ok';
+          statusText.textContent = 'LM Studio online';
+        } else {
+          statusDot.className = 'dot err';
+          statusText.textContent = 'LM Studio offline';
+        }
+      } catch {
+        statusDot.className = 'dot err';
+        statusText.textContent = 'Server error';
+      }
+
+      try {
+        const mRes = await fetch('/api/models');
+        if (!mRes.ok) return;
+        const data = await mRes.json();
+        const list = Array.isArray(data.models) && data.models.length ? data.models : ['local-model'];
+        const prev = modelEl.value;
+        modelEl.innerHTML = '';
+        for (const id of list) {
+          const opt = document.createElement('option');
+          opt.value = id;
+          opt.textContent = id;
+          modelEl.appendChild(opt);
+        }
+        if (list.includes(prev)) modelEl.value = prev;
+      } catch {
+        // Keep current options
+      }
+    }
+
+    async function sendChat() {
+      if (sending) return;
+      const text = promptEl.value.trim();
+      if (!text) return;
+
+      clearError();
+      sending = true;
+      sendBtn.disabled = true;
+
+      const model = modelEl.value || 'local-model';
+      history.push({ role: 'user', content: text });
+      promptEl.value = '';
+      promptEl.style.height = 'auto';
+      renderMessages();
+
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model,
+            messages: history.map(({ role, content }) => ({ role, content })),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || ('Request failed (HTTP ' + res.status + ')'));
+        }
+        history.push({ role: 'assistant', content: data.reply || '', model: data.model || model });
+        renderMessages();
+      } catch (err) {
+        history.pop();
+        promptEl.value = text;
+        renderMessages();
+        showError(err.message || String(err));
+      } finally {
+        sending = false;
+        sendBtn.disabled = false;
+        promptEl.focus();
+      }
+    }
+
+    promptEl.addEventListener('input', () => {
+      promptEl.style.height = 'auto';
+      promptEl.style.height = Math.min(promptEl.scrollHeight, 170) + 'px';
+    });
+
+    promptEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        sendChat();
+      }
+    });
+
+    document.getElementById('chat-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      sendChat();
+    });
+    document.getElementById('refresh-btn').addEventListener('click', checkHealthAndModels);
+    document.getElementById('clear-btn').addEventListener('click', () => {
+      history.length = 0;
+      clearError();
+      renderMessages();
+    });
+    document.getElementById('error-close').addEventListener('click', clearError);
+
+    checkHealthAndModels();
+  </script>
+</body>
+</html>
+"###
+}

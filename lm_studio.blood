@@ -1,0 +1,221 @@
+namespace rigpilot_lite
+
+/// Typed error surface for all LM Studio upstream interactions.
+@derive(std.Eq, std.Show)
+pub enum UpstreamError {
+    Unreachable { url: str, detail: str },
+    BadStatus { url: str, status: u16, detail: str },
+    InvalidResponse { detail: str },
+    BadRequest { detail: str },
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HealthPayload {
+    pub status: str,
+    pub service: str,
+    pub lm_studio_url: str,
+    pub lm_studio_reachable: bool,
+    pub error: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ModelEntry {
+    pub id: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ModelsUpstream {
+    pub data: Vec<ModelEntry>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ModelsResponse {
+    pub models: Vec<str>,
+    pub upstream: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChatMessage {
+    pub role: str,
+    pub content: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChatRequest {
+    pub model: str = "local-model",
+    pub messages: Vec<ChatMessage>,
+    pub temperature: Option<f64> = Option.None,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UpstreamChoiceMsg {
+    pub role: str = "assistant",
+    pub content: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UpstreamChoice {
+    pub message: UpstreamChoiceMsg,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChatUpstream {
+    pub model: str = "",
+    pub choices: Vec<UpstreamChoice>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ChatResponse {
+    pub reply: str,
+    pub model: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ApiErrorBody {
+    pub error: str,
+    pub code: str,
+}
+
+priv fn describe_client_error(err: http.ClientError) -> UpstreamError {
+    match err {
+        http.ClientError.Request { url, kind, .. } => {
+            UpstreamError.Unreachable { url: url.clone(), detail: "$kind" }
+        },
+        http.ClientError.Response { url, status, body, .. } => {
+            let preview: str = try { std.bytes.to_str(body.view_of())? } catch {
+                std.Malformed { .. } => "<non-UTF-8 upstream body>",
+            }
+            UpstreamError.BadStatus { url: url.clone(), status, detail: preview }
+        },
+    }
+}
+
+/// Proxies `GET {base_url}/v1/models` and filters out embedding models.
+pub fn fetch_models(base_url: str) -> Vec<str> needs { http.Client } fails { UpstreamError } {
+    let url: str = "$base_url/v1/models"
+    let resp: http.ClientResponse = try {
+        http.Client.execute(http.ClientRequest.get(url))?
+    } catch {
+        e => fail describe_client_error(e),
+    }
+
+    let body: str = try {
+        resp.text()?
+    } catch {
+        e => fail describe_client_error(e),
+    }
+
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail UpstreamError.BadStatus { url, status: resp.status, detail: body }
+    }
+
+    let parsed: ModelsUpstream = try {
+        std.json.decode<ModelsUpstream>(body)?
+    } catch {
+        e => fail UpstreamError.InvalidResponse { detail: "invalid /v1/models JSON: $e" },
+    }
+
+    let out: Vec<str> = []
+    for entry in parsed.data {
+        let lower: str = std.text.ascii_lower_str(entry.id)
+        if entry.id.len() > 0u64 && !lower.contains("embed") {
+            out.push(entry.id.clone())
+        }
+    }
+    out
+}
+
+/// Checks whether LM Studio responds to `/v1/models` without failing the health endpoint.
+pub fn check_health(base_url: str) -> HealthPayload needs { http.Client } {
+    try {
+        let _ = fetch_models(base_url)?
+        HealthPayload {
+            status: "ok",
+            service: "rigpilot-lite-blood",
+            lm_studio_url: base_url.clone(),
+            lm_studio_reachable: true,
+            error: "",
+        }
+    } catch {
+        UpstreamError.Unreachable { detail, .. } => HealthPayload {
+            status: "degraded",
+            service: "rigpilot-lite-blood",
+            lm_studio_url: base_url.clone(),
+            lm_studio_reachable: false,
+            error: "LM Studio unreachable: $detail",
+        },
+        UpstreamError.BadStatus { status, detail, .. } => HealthPayload {
+            status: "degraded",
+            service: "rigpilot-lite-blood",
+            lm_studio_url: base_url.clone(),
+            lm_studio_reachable: false,
+            error: "LM Studio HTTP $status: $detail",
+        },
+        UpstreamError.InvalidResponse { detail } => HealthPayload {
+            status: "degraded",
+            service: "rigpilot-lite-blood",
+            lm_studio_url: base_url.clone(),
+            lm_studio_reachable: false,
+            error: detail.clone(),
+        },
+        UpstreamError.BadRequest { detail } => HealthPayload {
+            status: "degraded",
+            service: "rigpilot-lite-blood",
+            lm_studio_url: base_url.clone(),
+            lm_studio_reachable: false,
+            error: detail.clone(),
+        },
+    }
+}
+
+/// Proxies `POST {base_url}/v1/chat/completions` for the provided conversation messages.
+pub fn proxy_chat(base_url: str, move req: ChatRequest) -> ChatResponse needs { http.Client } fails { UpstreamError } {
+    if req.messages.len() == 0u64 {
+        fail UpstreamError.BadRequest { detail: "messages must contain at least one entry" }
+    }
+
+    let trimmed_model: str = req.model.trim()
+    let chosen_model: str = if trimmed_model.len() > 0u64 {
+        trimmed_model
+    } else {
+        "local-model"
+    }
+
+    let outbound: ChatRequest = ChatRequest {
+        model: chosen_model.clone(),
+        messages: req.messages,
+        temperature: req.temperature,
+    }
+
+    let url: str = "$base_url/v1/chat/completions"
+    let http_req: http.ClientRequest = http.ClientRequest.post(url).with_json(outbound)
+    let resp: http.ClientResponse = try {
+        http.Client.execute(http_req)?
+    } catch {
+        e => fail describe_client_error(e),
+    }
+
+    let body: str = try {
+        resp.text()?
+    } catch {
+        e => fail describe_client_error(e),
+    }
+
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail UpstreamError.BadStatus { url, status: resp.status, detail: body }
+    }
+
+    let parsed: ChatUpstream = try {
+        std.json.decode<ChatUpstream>(body)?
+    } catch {
+        e => fail UpstreamError.InvalidResponse { detail: "invalid /v1/chat/completions JSON: $e" },
+    }
+
+    if parsed.choices.len() == 0u64 {
+        fail UpstreamError.InvalidResponse { detail: "upstream returned no choices" }
+    }
+
+    let reply_text: str = parsed.choices[0u64].message.content.clone()
+    let reply_model: str = if parsed.model.len() > 0u64 { parsed.model.clone() } else { chosen_model }
+    ChatResponse { reply: reply_text, model: reply_model }
+}
